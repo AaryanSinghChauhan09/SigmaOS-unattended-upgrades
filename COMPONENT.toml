@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-unattended-upgrades"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "Automated security upgrade scheduler and origin-pattern validator for SigmaOS"
