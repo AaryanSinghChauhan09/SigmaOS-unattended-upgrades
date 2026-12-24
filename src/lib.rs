@@ -206,8 +206,14 @@ pub fn parse_origins_patterns_config(text: &str) -> Result<Vec<OriginPattern>, U
             let Some(end) = after.find('"') else {
                 return Err(UnattendedError::InvalidPattern(t.to_string()));
             };
-            out.push(parse_origin_pattern(&after[..end])?);
-            found = true;
+            // Only quoted segments that look like patterns (contain '='
+            // and no spaces before the first '=') are origins; values
+            // like `"true"` in `AutoFixInterruptedDpkg "true";` are
+            // skipped.
+            if after[..end].contains('=') {
+                out.push(parse_origin_pattern(&after[..end])?);
+                found = true;
+            }
             rest = &after[end + 1..];
         }
         if !found {

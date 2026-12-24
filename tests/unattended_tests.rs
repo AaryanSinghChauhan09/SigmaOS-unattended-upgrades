@@ -136,3 +136,27 @@ fn parse_origins_patterns_config_rejects_floating_codename_aaa() {
         sigmaos_unattended_upgrades_lib::UnattendedError::FloatingCodename(_)
     ));
 }
+
+#[test]
+fn parse_origins_patterns_config_handles_real_iso_config_aaa() {
+    // Arrange — verbatim shape of SigmaOS-ISO's
+    // 50sigmaos-unattended-upgrades (apt.conf snippet).
+    let text = "// comment\n\
+                Unattended-Upgrade::Origins-Pattern {\n\
+                \x20   \"origin=Debian,codename=${distro_codename},label=Debian-Security\";\n\
+                \x20   \"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n\
+                \x20   \"origin=SigmaOS,codename=trixie-sigmaos-security,label=SigmaOS\";\n\
+                };\n\
+                Unattended-Upgrade::Package-Blacklist {\n\
+                };\n\
+                Unattended-Upgrade::AutoFixInterruptedDpkg \"true\";\n\
+                Unattended-Upgrade::Automatic-Reboot \"false\";\n";
+
+    // Act
+    let pats = sigmaos_unattended_upgrades_lib::parse_origins_patterns_config(text).unwrap();
+
+    // Assert — exactly the three origin patterns; bool values skipped.
+    assert_eq!(pats.len(), 3);
+    assert_eq!(pats[2].origin.as_deref(), Some("SigmaOS"));
+    assert_eq!(pats[2].codename.as_deref(), Some("trixie-sigmaos-security"));
+}
