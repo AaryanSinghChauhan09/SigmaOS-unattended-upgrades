@@ -11,7 +11,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust — 3 source file(s), ~558 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** fix(config-parser): skip quoted non-pattern values (2026-12-24)
+- **Last commit:** skills: add Kali Linux benchmarks to parity skill (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
