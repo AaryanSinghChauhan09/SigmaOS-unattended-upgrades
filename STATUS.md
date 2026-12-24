@@ -1,6 +1,6 @@
 # SigmaOS-unattended-upgrades — Status, Connections & AI Agent Rules
 
-> **Last Inspected:** 2026-12-24 · **License:** `GPL-3.0-or-later` · **Maturity:** `Scaffold`
+> **Last Inspected:** 2026-12-24 · **License:** `GPL-3.0-or-later` · **Maturity:** `Beta`
 
 ## 1. Current Working Status
 

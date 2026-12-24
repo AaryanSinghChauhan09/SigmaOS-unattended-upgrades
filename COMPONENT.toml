@@ -12,6 +12,6 @@ provides = ["unattended-upgrades","security-updates"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "cargo test: 6 tests (origin matching, blacklist, kernel/reboot plan, config parsing, failure paths); clippy -D warnings and fmt clean"
+next_milestone = "apt-listchanges/apt-history candidate feed and systemd timer unit"

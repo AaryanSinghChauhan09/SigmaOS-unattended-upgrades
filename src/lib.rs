@@ -20,7 +20,7 @@ pub enum UnattendedError {
 }
 
 /// Parsed `Origins-Pattern` entry (`origin=...`, `codename=...`, `label=...`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OriginPattern {
     /// Expected `Origin` Release field.
     pub origin: Option<String>,
@@ -31,7 +31,7 @@ pub struct OriginPattern {
 }
 
 /// Candidate package update metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CandidatePackage {
     /// Package name.
     pub name: String,
@@ -42,20 +42,27 @@ pub struct CandidatePackage {
     /// Release `Label`.
     pub label: String,
     /// Whether this update is a kernel package.
+    #[serde(default)]
     pub is_kernel: bool,
 }
 
 /// Unattended-upgrade policy configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpgradePolicy {
     /// Allowed security/overlay origin patterns.
     pub origins_pattern: Vec<OriginPattern>,
     /// Blacklisted package names (never auto-upgraded).
     pub blacklist: Vec<String>,
     /// Remove unused kernel packages automatically.
+    #[serde(default = "default_true")]
     pub remove_unused_kernel: bool,
     /// Automatic reboot after kernel updates (defaults to `false`).
+    #[serde(default)]
     pub automatic_reboot: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UpgradePolicy {
@@ -136,4 +143,80 @@ pub fn select_upgrades<'a>(
         .filter(|c| !policy.blacklist.iter().any(|b| b == &c.name))
         .filter(|c| policy.origins_pattern.iter().any(|p| matches_origin(c, p)))
         .collect()
+}
+
+/// Upgrade plan produced from a candidate list: what would be installed,
+/// which selected updates touch the kernel, and whether a reboot is
+/// required under policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UpgradePlan {
+    /// Names of selected packages (sorted, deduplicated).
+    pub selected: Vec<String>,
+    /// Selected packages flagged as kernel updates.
+    pub kernel_updates: Vec<String>,
+    /// `true` when `automatic_reboot` is on and a kernel update was
+    /// selected — mirrors the `Unattended-Upgrade::Automatic-Reboot`
+    /// semantics.
+    pub reboot_required: bool,
+    /// Whether unused-kernel removal is enabled by policy.
+    pub remove_unused_kernel: bool,
+}
+
+/// Build an [`UpgradePlan`] from `candidates` under `policy`.
+pub fn plan_upgrades(policy: &UpgradePolicy, candidates: &[CandidatePackage]) -> UpgradePlan {
+    let mut selected: Vec<String> = select_upgrades(policy, candidates)
+        .into_iter()
+        .map(|c| c.name.clone())
+        .collect();
+    selected.sort();
+    selected.dedup();
+    let kernel_updates: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.is_kernel && selected.iter().any(|n| n == &c.name))
+        .map(|c| c.name.clone())
+        .collect();
+    UpgradePlan {
+        reboot_required: policy.automatic_reboot && !kernel_updates.is_empty(),
+        remove_unused_kernel: policy.remove_unused_kernel,
+        selected,
+        kernel_updates,
+    }
+}
+
+/// Parse `Origins-Pattern`-style lines from an
+/// `unattended-upgrades` configuration fragment.
+///
+/// Accepts lines like
+/// `"origin=Debian,codename=trixie-security,label=Debian-Security";`
+/// (the `Unattended-Upgrade::Allowed-Origins` / `Origins-Pattern` form)
+/// and bare `key=value,...` lines. Comment (`#`) and empty lines are
+/// skipped; a malformed pattern fails the whole parse.
+pub fn parse_origins_patterns_config(text: &str) -> Result<Vec<OriginPattern>, UnattendedError> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Extract quoted segments when present.
+        let mut found = false;
+        let mut rest = t;
+        while let Some(start) = rest.find('"') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('"') else {
+                return Err(UnattendedError::InvalidPattern(t.to_string()));
+            };
+            out.push(parse_origin_pattern(&after[..end])?);
+            found = true;
+            rest = &after[end + 1..];
+        }
+        if !found {
+            // Bare pattern line — strip trailing ';' handled by parser.
+            let candidate = t.trim_end_matches(';').trim();
+            if candidate.contains('=') {
+                out.push(parse_origin_pattern(candidate)?);
+            }
+        }
+    }
+    Ok(out)
 }
