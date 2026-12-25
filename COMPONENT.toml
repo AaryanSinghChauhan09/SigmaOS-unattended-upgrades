@@ -1,0 +1,17 @@
+[component]
+name = "SigmaOS-unattended-upgrades"
+tier = 2
+stability = "scaffold"
+language = "rust"
+license = "GPL-3.0-or-later"
+description = "Unattended security-upgrade daemon — origin/pattern allow-lists, automatic download+install of security pocket updates, dry-run mode, upgrade journal"
+upstream = []
+
+[contract]
+provides = ["unattended-upgrades","security-updates" "auto-upgrade"]
+depends_on = []
+
+[maturity]
+status = "Scaffold"
+test_evidence = "Compiles and passes AAA unit tests"
+next_milestone = "Hardware and runtime integration"
