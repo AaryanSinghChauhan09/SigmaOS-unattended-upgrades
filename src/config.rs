@@ -25,6 +25,21 @@ pub struct OriginPattern {
     pub archive: Option<String>,
 }
 
+/// Floating suite names are forbidden in security origins — a
+/// pattern like `codename=stable` silently follows whatever the mirror
+/// currently serves, defeating the allow-list's pinning purpose.
+fn reject_floating_codename(field: &str, v: &str) -> Result<(), String> {
+    let bare = v.trim_matches(|c| c == '"' || c == '\'' || c == ';').trim();
+    // Only reject literal floating names — globs and ${} vars exempt.
+    if bare.contains('*') || bare.contains('?') || bare.contains("${") {
+        return Ok(());
+    }
+    if matches!(bare, "stable" | "testing" | "unstable" | "sid") {
+        return Err(format!("floating codename '{bare}' forbidden in {field}"));
+    }
+    Ok(())
+}
+
 impl OriginPattern {
     /// Parse an Allowed-Origins entry. Two grammars are accepted:
     /// `origin=Debian,codename=trixie,label=Debian-Security` (key=value)
@@ -47,6 +62,7 @@ impl OriginPattern {
                 return Err(format!("bad origin entry '{text}'"));
             }
             p.origin = Some(o.trim().to_string());
+            reject_floating_codename("codename", c.trim())?;
             p.codename = Some(c.trim().to_string());
             return Ok(p);
         }
@@ -61,8 +77,14 @@ impl OriginPattern {
             let v = v.trim().to_string();
             match k.trim() {
                 "origin" | "o" => p.origin = Some(v),
-                "codename" | "suite" | "a" => p.codename = Some(v),
-                "archive" => p.archive = Some(v),
+                "codename" | "suite" | "a" => {
+                    reject_floating_codename("codename", &v)?;
+                    p.codename = Some(v)
+                }
+                "archive" => {
+                    reject_floating_codename("archive", &v)?;
+                    p.archive = Some(v)
+                }
                 "label" | "l" => p.label = Some(v),
                 "site" | "s" => p.site = Some(v),
                 other => return Err(format!("unknown origin key '{other}'")),
@@ -370,6 +392,15 @@ mod tests {
         let r = parse_config(text);
         // Assert
         assert!(matches!(r, Err(ConfigError::BadOrigin { .. })));
+    }
+
+    #[test]
+    fn floating_codename_rejected() {
+        // Arrange / Act / Assert
+        assert!(OriginPattern::parse("origin=Debian,codename=stable").is_err());
+        assert!(OriginPattern::parse("Debian:testing").is_err());
+        assert!(OriginPattern::parse("origin=Debian,codename=trixie").is_ok());
+        assert!(OriginPattern::parse("origin=Debian,codename=${distro_codename}").is_ok());
     }
 
     #[test]

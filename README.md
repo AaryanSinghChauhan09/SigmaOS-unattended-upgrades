@@ -58,6 +58,9 @@ sigmaos-unattended-upgrades journal  # raw journal dump
 state. `--json` emits machine-readable plans; `--static-cand` injects
 candidates for offline testing.
 
+- Floating codenames (`stable`/`testing`/`unstable`/`sid`) in Allowed-Origins patterns are rejected — patterns must pin named suites.
+- Kernel-package upgrades count toward reboot requirements alongside `/var/run/reboot-required`.
+
 ## Safety properties
 
 - Fail-closed: malformed config entries are fatal; unknown keys warn.
@@ -76,7 +79,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```
 
-29 tests: config parsing (both list forms), origin/pattern matching,
+35 tests: config parsing (both list forms), origin/pattern matching,
 upgrade planning decisions, journal round-trip, phased apt execution
 via `FakeRunner`, and CLI integration.
 

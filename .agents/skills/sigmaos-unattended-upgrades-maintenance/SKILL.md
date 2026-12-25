@@ -1,54 +1,53 @@
 ---
 name: sigmaos-unattended-upgrades-maintenance
-description: Maintenance rules, current status, competitor gap analysis, and verification gates for SigmaOS-unattended-upgrades.
+description: Maintain SigmaOS-unattended-upgrades (system): Unattended security-upgrade daemon — apt origin/pattern allow-lists, phased apt-get download+install, dry-run default, JSONL upgrade journal
 ---
 
-# SigmaOS-unattended-upgrades — Component Maintenance Skill
+# SigmaOS-unattended-upgrades Maintenance & Parity Skill
 
-Use this skill whenever modifying `SigmaOS-unattended-upgrades` code, tests, manifests, or documentation.
+Use this skill whenever modifying `SigmaOS-unattended-upgrades` code, manifests, tests, or documentation.
 
-## 1. Component Identity
+## 1. Current Component Status (Observed)
 
-| Field | Value |
-|-------|-------|
-| **Name** | `SigmaOS-unattended-upgrades` |
-| **Kebab** | `unattended-upgrades` |
-| **Description** | Automated security upgrade scheduler and origin-pattern validator |
-| **Version** | 0.1.0 |
-| **Kind** | component |
-| **Category** | System |
-| **Language** | rust |
-| **License** | GPL-3.0-or-later |
-| **Tier** | Tier 2 |
-| **Provides** | unattended-upgrades, security-updates |
-| **Depends on** | None declared |
+- **Component:** `SigmaOS-unattended-upgrades` · **Version:** `0.1.0` · **Category:** `system` · **Maturity:** `Beta`
+- **Primary Language:** `Rust` · **Source Files:** 6 (2053 non-empty LOC) · **Dedicated Test Files:** 2
+- **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
+- **Provides:** `unattended-upgrades`, `security-updates`, `auto-upgrade`
+- **Depends On:** `SigmaOS-apt`
+- **Test Evidence:** cargo test: 35 tests (27 lib + 8 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)
+- **Next Milestone:** systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), apt-history candidate feed
 
-## 2. Current Status
+## 2. Source of Truth
 
-- **Working State:** Implemented — see `src/lib.rs` + `src/main.rs`; domain logic is real, not scaffold.
-- **Maturity:** Beta
-- **Test Evidence:** 6 tests (origin matching, blacklist, kernel/reboot plan, config parsing, failure paths); fmt/clippy clean.
-- **Next Milestone:** apt-listchanges/apt-history candidate feed and systemd timer unit
-- **CI Workflows:** see `.github/workflows/`
-- **Git State:** `main`, pushed to origin.
+- `COMPONENT.toml`: component contract (`provides`, `depends_on`), version, and maturity.
+- `STATUS.md` & `wiki/`: current working status, connections, and dated roadmap.
+- `tools-sigmaos.sh`: fleet interconnect hook.
+- Key source files: `src/config.rs`, `src/journal.rs`, `src/lib.rs`, `src/main.rs`, `src/matcher.rs`, `src/plan.rs`
 
-## 3. Rules & Guidelines
+## 3. Domain Rules & Open-Source OS Parity (Package Management & Distro Parity)
 
-### 3.1 Non-Negotiable Directives (all SigmaOS repos)
+- **Competitor Parity Benchmarks (Internal Reference Only):** Arch pacman/libalpm + AUR, Debian trixie dpkg/apt/deb822/sbuild/lintian/piuparts/autopkgtest, LMDE/Mint apt-mint, NixOS declarative manifests, Fedora dnf, openSUSE zypper, FreeBSD pkg.
+- **SigmaOS Core Mandates:**
+  - **No Demo & No Stub:** ship real, tested code; never leave `todo!()` or dummy outputs.
+  - **SigmaOS Identity Only:** never leak upstream/external project names into shipped code, comments, or UI. Maintain `GPL-3.0-or-later`.
+  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Interface Segregation, Separation of Mechanism & Policy, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
+  - **Git & Security Hygiene:** single `main` branch (feature branches only for isolated tests, merged after passing), zero hardcoded secrets, no stale tags/releases.
+- **Domain-Specific Rules:**
+  - Validate package names, versions, architectures, and archive paths; reject `/` or `..` path traversal and untrusted symlinks.
+  - Pin named suites (`trixie`, never floating `stable`), use `deb822` `.sources` with `signed-by=` keyrings (never `apt-key`), and record `SOURCE_DATE_EPOCH`.
+  - Never bypass cryptographic signature or checksum verification by default; fail closed on malformed manifests or bad hashes.
+  - Use atomic temp-file + fsync + rename for package database and state mutations with RAII rollback on error.
+  - Preserve `sigmaos-pm` dispatcher compatibility and fallback bridges across Arch/Debian/Mint/RHEL/SUSE/Nix/BSD.
 
-- **SigmaOS Identity Only:** No upstream distro names, trademarks, or project references in shipped code, CLI output, comments, or UI strings. Internal skills and gap matrices may name competitors for benchmarking only.
-- **No Demo, No Stub:** Every scaffold, `todo!()`, `unimplemented!()`, or dummy output must be real, tested, production-ready code before the work is considered done.
-- **No Unsafe Code:** Rust crates enforce `#![forbid(unsafe_code)]` at the crate root. Exceptions only for kernel/driver/FFI crates with explicit, justified, reviewed `unsafe` blocks.
-- **GPL-3.0-or-later:** All SigmaOS components carry `GPL-3.0-or-later`. Never introduce an incompatible license or strip license headers.
-- **Zero Hardcoded Secrets:** No API keys, tokens, passwords, or private keys in source, configuration files, or logs.
+## 4. Known Gaps & Competitor Parity Checklist
 
-### 3.2 Component-Specific Rules
+- [ ] Verify lockfile/manifest/`deb822` parsing, checksum validation, and failure-path tests.
+- [ ] Maintain CLI flag parity (`--dry-run`, `--arch`, `--json`, `-h/--help`).
+- [ ] Keep `COMPONENT.toml` `[contract]` `provides`/`depends_on` synced with `SigmaOS/COMPONENTS.toml`.
 
-- **Origin matching:** package origins are matched against allowed/blacklist patterns exactly; no substring surprises.
-- **Reboot/kernel safety:** kernel upgrades and reboot-required sets are classified explicitly in the plan; automatic reboot is never implied.
-- **Config parsing:** 50unattended-upgrades-style config fails on malformed lines with line numbers.
+## 5. Mandatory Verification Gate
 
-### 3.3 Build & Test Commands
+Run these checks before committing or marking any change done (never report a check as passing unless run on the final tree):
 
 ```sh
 cargo fmt --all -- --check
@@ -57,28 +56,4 @@ cargo build
 cargo test
 ```
 
-Gates are offline-safe. AAA pattern mandatory for new tests; failure/malformed-input paths must be covered.
-
-### 3.4 Competitor Gap Analysis
-
-| Capability | Reference (Debian unattended-upgrades, apt-daily timers, dnf-automatic, Mint Update Manager) | SigmaOS-unattended-upgrades |
-|---|---|---|
-| Origin pattern matching | unattended-upgrades | implemented | 6 tests |
-| Upgrade plan (kernel/reboot) | needrestart | implemented | plan classification covered |
-| Candidate feed | apt history/listchanges | missing | next milestone |
-| systemd timer | apt-daily timers | missing | next milestone |
-
-### 3.5 Security & Documentation Notes
-
-- Fail-fast errors; no silent fallback to insecure defaults.
-- Destructive operations default to dry-run where applicable.
-- Docs live in `README.md` + GitHub Wiki; keep `docs/` minimal.
-
-## 4. Verification Checklist Before Commit
-
-- [ ] `cargo fmt --all -- --check` clean
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings` clean
-- [ ] `cargo test` green (AAA tests for every new path)
-- [ ] `COMPONENT.toml` maturity/test_evidence updated
-- [ ] `STATUS.md` / `AI-AGENT-STATUS.md` regenerated
-- [ ] Commit on `main`, push `origin main`
+When `[contract]` (`provides` or `depends_on`) changes, also run `make verify` in `SigmaOS`.

@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-unattended-upgrades
 - **Description:** Unattended security-upgrade daemon — apt origin/pattern allow-lists, phased apt-get download+install, dry-run default, JSONL upgrade journal
-- **Implementation:** Rust — 7 source file(s), ~2224 LOC
+- **Implementation:** Rust — 8 source file(s), ~2375 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** Implement unattended security-upgrade daemon (2026-12-25)
-- **Working tree:** clean
+- **Last commit:** merge: reconcile remote docs/skills history with local implementation (2026-12-25)
+- **Working tree:** 10 uncommitted change(s)
 
 ## Connection status
 
@@ -26,9 +26,9 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## What's next
 
 - **Declared maturity:** `Beta`
-- **Next milestone:** systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), .changes-file origin metadata
-- **Test evidence:** cargo test: 29 tests (25 lib + 4 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)
-- Declared next milestone: systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), .changes-file origin metadata
+- **Next milestone:** systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), apt-history candidate feed
+- **Test evidence:** cargo test: 35 tests (27 lib + 8 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)
+- Declared next milestone: systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), apt-history candidate feed
 - Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
 - Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 

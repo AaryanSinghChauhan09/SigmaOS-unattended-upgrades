@@ -130,6 +130,23 @@ pub fn build_plan(
     UpgradePlan { items }
 }
 
+/// Kernel package names (image/headers/modules meta-packages).
+pub fn is_kernel_pkg(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("linux-image")
+        || n.starts_with("linux-headers")
+        || n.starts_with("linux-modules")
+        || n.starts_with("linux-kbuild")
+        || n.contains("-kernel")
+        || n.starts_with("kernel")
+}
+
+/// True when any selected package is a kernel package — kernel
+/// upgrades imply a reboot need regardless of the marker file.
+pub fn plan_needs_reboot(plan: &UpgradePlan) -> bool {
+    plan.selected().iter().any(|p| is_kernel_pkg(&p.name))
+}
+
 /// Detect whether a reboot is required after upgrade.
 /// Production checks `/var/run/reboot-required`; tests inject the flag.
 pub fn reboot_required(marker_exists: bool, automatic_reboot: bool) -> bool {
@@ -246,6 +263,15 @@ mod tests {
     }
 
     #[test]
+    fn kernel_packages_flagged() {
+        // Arrange / Act / Assert
+        assert!(is_kernel_pkg("linux-image-amd64"));
+        assert!(is_kernel_pkg("linux-headers-6.12"));
+        assert!(!is_kernel_pkg("openssl"));
+        assert!(!is_kernel_pkg("bash"));
+    }
+
+    #[test]
     fn reboot_requires_marker_and_flag() {
         // Arrange / Act / Assert
         assert!(reboot_required(true, true));
@@ -256,10 +282,10 @@ mod tests {
     #[test]
     fn origin_pattern_parse_aliases() {
         // Arrange / Act
-        let p = OriginPattern::parse("o=Debian,a=stable,l=Debian").unwrap();
+        let p = OriginPattern::parse("o=Debian,a=trixie,l=Debian").unwrap();
         // Assert
         assert_eq!(p.origin.as_deref(), Some("Debian"));
-        assert_eq!(p.codename.as_deref(), Some("stable"));
+        assert_eq!(p.codename.as_deref(), Some("trixie"));
         assert_eq!(p.label.as_deref(), Some("Debian"));
     }
 }

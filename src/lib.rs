@@ -26,7 +26,7 @@ use std::process::Command;
 
 use config::Config;
 use journal::{Event, Journal, Record};
-use plan::{build_plan, Decision, UpgradablePkg, UpgradePlan};
+use plan::{build_plan, plan_needs_reboot, Decision, UpgradablePkg, UpgradePlan};
 
 /// Errors surfaced by the upgrader.
 #[derive(Debug, thiserror::Error)]
@@ -496,8 +496,9 @@ impl<R: Runner> Upgrader<R> {
                     detail: tail(&a.stdout, 200),
                 })?;
             }
-            // Reboot marker → optional reboot request.
-            if self.cfg.automatic_reboot && self.reboot_marker.exists() {
+            // Reboot marker or kernel upgrade → optional reboot.
+            let marker = self.reboot_marker.exists();
+            if self.cfg.automatic_reboot && (marker || plan_needs_reboot(&plan)) {
                 rebooted = true;
                 self.journal.append(&Record {
                     ts: unix_now(),
@@ -505,7 +506,7 @@ impl<R: Runner> Upgrader<R> {
                     pkg: String::new(),
                     from: String::new(),
                     to: String::new(),
-                    detail: format!("marker={}", self.reboot_marker.display()),
+                    detail: format!("marker={} kernel={}", marker, plan_needs_reboot(&plan)),
                 })?;
             }
         }

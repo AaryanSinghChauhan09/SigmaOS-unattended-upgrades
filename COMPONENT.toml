@@ -13,5 +13,5 @@ depends_on = ["SigmaOS-apt"]
 
 [maturity]
 status = "Beta"
-test_evidence = "cargo test: 29 tests (25 lib + 4 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)"
-next_milestone = "systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), .changes-file origin metadata"
+test_evidence = "cargo test: 35 tests (27 lib + 8 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)"
+next_milestone = "systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), apt-history candidate feed"

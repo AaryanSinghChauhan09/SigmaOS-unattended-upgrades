@@ -9,7 +9,7 @@ Apply this skill when updating documentation, manifests, or CI/workflow files in
 
 ## 1. Present Repo Surfaces
 
-- **Tracked Docs & Manifests:** `COMPONENT.toml`, `AGENTS.md`, `LICENSE`, `CHANGELOG.md`
+- **Tracked Docs & Manifests:** `README.md`, `STATUS.md`, `wiki/Home.md`, `COMPONENT.toml`, `AGENTS.md`, `LICENSE`, `CHANGELOG.md`
 
 ## 2. Documentation & Wiki Sync
 
