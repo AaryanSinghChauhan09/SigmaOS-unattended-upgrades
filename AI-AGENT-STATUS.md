@@ -7,12 +7,12 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-unattended-upgrades
-- **Description:** Unattended security-upgrade daemon — origin/pattern allow-lists, automatic download+install of security pocket updates, dry-run mode, upgrade journal
+- **Description:** Unattended security-upgrade daemon — apt origin/pattern allow-lists, phased apt-get download+install, dry-run default, JSONL upgrade journal
 - **Implementation:** Rust — 7 source file(s), ~2224 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: scaffold SigmaOS-unattended-upgrades component (2026-12-25)
-- **Working tree:** 13 uncommitted change(s)
+- **Last commit:** Implement unattended security-upgrade daemon (2026-12-25)
+- **Working tree:** clean
 
 ## Connection status
 
