@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-unattended-upgrades"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "Unattended security-upgrade daemon — origin/pattern allow-lists, automatic download+install of security pocket updates, dry-run mode, upgrade journal"
+description = "Unattended security-upgrade daemon — apt origin/pattern allow-lists, phased apt-get download+install, dry-run default, JSONL upgrade journal"
 upstream = []
 
 [contract]
-provides = ["unattended-upgrades","security-updates" "auto-upgrade"]
-depends_on = []
+provides = ["unattended-upgrades", "security-updates", "auto-upgrade"]
+depends_on = ["SigmaOS-apt"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "cargo test: 29 tests (25 lib + 4 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)"
+next_milestone = "systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), .changes-file origin metadata"

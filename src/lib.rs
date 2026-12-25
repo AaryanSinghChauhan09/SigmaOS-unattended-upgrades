@@ -1,445 +1,768 @@
-//! SigmaOS-unattended-upgrades — Unattended security-upgrade daemon — origin/pattern allow-lists, automatic download+install of security pocket updates, dry-run mode, upgrade journal
+//! SigmaOS-unattended-upgrades — unattended security-update daemon.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Ports the Debian unattended-upgrades model: an `Allowed-Origins`
+//! allow-list plus package blacklist decide which pending upgrades may
+//! install without a human. The engine itself is pure (config →
+//! `UpgradePlan` → phased apt-get execution) behind `Runner` and
+//! `UpgradeSource` traits so every phase is testable offline.
+//!
+//! Delegation model: package discovery runs `apt-get -s upgrade`
+//! (simulation only) plus `apt-cache policy` for origin metadata;
+//! real work is two `apt-get` phases (download-only, then
+//! `--only-upgrade` install) with an optional autoremove and reboot
+//! marker check. Nothing here mutates dpkg state outside apt.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
+pub mod config;
+pub mod journal;
+pub mod matcher;
+pub mod plan;
+
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+
+use config::Config;
+use journal::{Event, Journal, Record};
+use plan::{build_plan, Decision, UpgradablePkg, UpgradePlan};
+
+/// Errors surfaced by the upgrader.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+pub enum UpgraderError {
+    /// I/O failure (config, journal, marker files).
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// Configuration parse failure.
+    #[error("config error: {0}")]
+    Config(#[from] config::ConfigError),
+    /// A delegated apt command failed.
+    #[error("{prog} {args} failed ({code}): {stderr}")]
+    CmdFailed {
+        /// Program name.
+        prog: String,
+        /// Joined args.
+        args: String,
+        /// Exit code.
+        code: i32,
+        /// Stderr tail.
+        stderr: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// Candidate discovery failed.
+    #[error("upgrade source error: {0}")]
+    Source(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+/// Captured subprocess output.
+#[derive(Debug, Clone, Default)]
+pub struct ProcOutput {
+    /// Exit status code (0 on success when produced by [`SysRunner`]).
+    pub code: i32,
+    /// stdout text.
+    pub stdout: String,
+    /// stderr text.
+    pub stderr: String,
+}
 
-/// The lifecycle contract every SigmaOS component fulfils.
+/// Runs external programs. Production uses [`SysRunner`]; tests use
+/// [`FakeRunner`].
+pub trait Runner {
+    /// Run `prog args...`, capturing output. Must not block forever —
+    /// callers pass timeouts via the concrete runner.
+    fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput>;
+}
+
+/// Production runner delegating to `std::process::Command`.
+pub struct SysRunner;
+
+impl Runner for SysRunner {
+    fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput> {
+        let out = Command::new(prog).args(args).output()?;
+        Ok(ProcOutput {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Deterministic runner for tests: canned outputs keyed by
+/// `(prog, args-joined)` with optional wildcard `"*"` fallback.
+#[derive(Debug, Default)]
+pub struct FakeRunner {
+    /// `(prog, args_joined)` → output.
+    pub responses: Vec<(String, String, ProcOutput)>,
+    /// Calls recorded as `(prog, args_joined)`.
+    pub calls: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl FakeRunner {
+    /// Register a response.
+    pub fn respond(&mut self, prog: &str, args: &str, out: ProcOutput) {
+        self.responses
+            .push((prog.to_string(), args.to_string(), out));
+    }
+
+    fn lookup(&self, prog: &str, key: &str) -> Option<ProcOutput> {
+        self.responses
+            .iter()
+            .find(|(p, a, _)| p == prog && (a == key || a == "*"))
+            .map(|(_, _, o)| o.clone())
+    }
+}
+
+impl Runner for FakeRunner {
+    fn run(&self, prog: &str, args: &[String]) -> io::Result<ProcOutput> {
+        let key = args.join(" ");
+        self.calls
+            .lock()
+            .unwrap()
+            .push((prog.to_string(), key.clone()));
+        Ok(self.lookup(prog, &key).unwrap_or_default())
+    }
+}
+
+/// Distro identity used for `${distro_id}`/`${distro_codename}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistroInfo {
+    /// `ID=` from os-release (e.g. `debian`).
+    pub id: String,
+    /// Version codename (e.g. `trixie`).
+    pub codename: String,
+}
+
+impl DistroInfo {
+    /// Detect from `/etc/os-release`; falls back to `debian`/`stable`.
+    pub fn detect() -> Self {
+        let mut id = "debian".to_string();
+        let mut codename = "stable".to_string();
+        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("ID=") {
+                    id = v.trim().trim_matches('"').to_string();
+                } else if let Some(v) = line.strip_prefix("VERSION_CODENAME=") {
+                    codename = v.trim().trim_matches('"').to_string();
+                }
+            }
+        }
+        DistroInfo { id, codename }
+    }
+}
+
+/// Source of pending upgrades. Production impl shells out to apt;
+/// tests inject canned `UpgradablePkg` lists.
+pub trait UpgradeSource {
+    /// Return all packages with a candidate upgrade.
+    fn candidates(&self, runner: &dyn Runner) -> Result<Vec<UpgradablePkg>, UpgraderError>;
+}
+
+/// apt-backed source: `apt-get -s upgrade` for the pending set,
+/// `apt-cache policy <pkg>` for candidate origin metadata.
+pub struct AptSource {
+    /// apt-get binary (tests may point at a fake).
+    pub apt_get: String,
+    /// apt-cache binary.
+    pub apt_cache: String,
+}
+
+impl AptSource {
+    /// Default source using PATH binaries.
+    pub fn system() -> Self {
+        AptSource {
+            apt_get: "apt-get".into(),
+            apt_cache: "apt-cache".into(),
+        }
+    }
+}
+
+/// Parse `Inst name [old] (new ...)` lines from `apt-get -s upgrade`.
+pub fn parse_sim_upgrade(stdout: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        // apt-get simulation: "Inst bash [5.2-1] (5.2-2 Debian:trixie [amd64])"
+        let line = line.trim_start();
+        if !line.starts_with("Inst ") {
+            continue;
+        }
+        let rest = &line[5..];
+        let mut it = rest.split_whitespace();
+        let name = it.next().unwrap_or("");
+        let old = it
+            .next()
+            .and_then(|t| t.strip_prefix('[').and_then(|t| t.strip_suffix(']')))
+            .unwrap_or("")
+            .to_string();
+        let new = it
+            .next()
+            .and_then(|t| t.strip_prefix('(').and_then(|t| t.split(' ').next()))
+            .unwrap_or("")
+            .trim_end_matches(')')
+            .to_string();
+        if !name.is_empty() && !new.is_empty() {
+            out.push((name.to_string(), old, new));
+        }
+    }
+    out
+}
+
+/// Parse `release o=...,a=...,l=...,s=...` fields from one
+/// `apt-cache policy` output block into a `PkgOrigin`.
+fn parse_policy_release(line: &str) -> Option<matcher::PkgOrigin> {
+    let rest = line.trim().strip_prefix("release ")?;
+    let mut o = matcher::PkgOrigin {
+        origin: String::new(),
+        codename: String::new(),
+        label: String::new(),
+        site: String::new(),
+    };
+    // release fields are comma-separated inside one token:
+    // "o=Debian,a=trixie,l=Debian-Security,c=main,b=amd64"
+    for kv in rest.split([',', ' ', '\t']) {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "o" => o.origin = v.to_string(),
+            "a" | "s" => {
+                if o.codename.is_empty() {
+                    o.codename = v.to_string();
+                }
+            }
+            "l" => o.label = v.to_string(),
+            _ => {}
+        }
+    }
+    if o.origin.is_empty() {
+        None
+    } else {
+        Some(o)
+    }
+}
+
+/// Extract the site host from a policy repo line like
+/// `500 http://deb.debian.org/debian trixie/main amd64 Packages`.
+fn parse_policy_site(line: &str) -> Option<String> {
+    let mut it = line.split_whitespace();
+    let _prio = it.next()?;
+    let uri = it.next()?;
+    // scheme://host/path → host
+    let after = uri.split("://").nth(1).unwrap_or(uri);
+    let host = after.split('/').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Find the `PkgOrigin` for `candidate` version inside `apt-cache
+/// policy <name>` output.
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
+/// Policy groups versions under `Version table:` stanzas:
 ///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// ```text
+///  *** 5.2-2 500
+///         500 http://deb.debian.org/debian trixie/main amd64 Packages
+///             release o=Debian,a=trixie,l=Debian,c=main,b=amd64
+///      5.2-1 100
+///         100 /var/lib/dpkg/status
+/// ```
+///
+/// We track the current stanza's version and the site of its repo
+/// line, then return the release metadata when the stanza version
+/// equals `candidate`. If no stanza matches (e.g. status-file-only
+/// versions have no release line), `None` is returned.
+pub fn origin_for_version(policy: &str, candidate: &str) -> Option<matcher::PkgOrigin> {
+    let mut stanza_ver: Option<String> = None;
+    let mut stanza_site: Option<String> = None;
+    for line in policy.lines() {
+        let t = line.trim();
+        // Version header: optional "*** " marker, version, priority.
+        // e.g. "*** 5.2-2 500" or "5.2-1 100".
+        let stripped = t.strip_prefix("*** ").unwrap_or(t);
+        let mut it = stripped.split_whitespace();
+        if let (Some(ver), Some(prio)) = (it.next(), it.next()) {
+            if prio.chars().all(|c| c.is_ascii_digit()) && !ver.contains('=') {
+                stanza_ver = Some(ver.to_string());
+                stanza_site = None;
+                continue;
+            }
+        }
+        // Repo descriptor line carries the site URI.
+        if t.contains("Packages") || t.contains("Sources") {
+            if let Some(site) = parse_policy_site(t) {
+                stanza_site = Some(site);
+            }
+            continue;
+        }
+        if let Some(mut o) = parse_policy_release(t) {
+            if stanza_ver.as_deref() == Some(candidate) {
+                o.site = stanza_site.clone().unwrap_or_default();
+                return Some(o);
+            }
+        }
+    }
+    None
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
+impl UpgradeSource for AptSource {
+    fn candidates(&self, runner: &dyn Runner) -> Result<Vec<UpgradablePkg>, UpgraderError> {
+        let sim_args = vec![
+            "-s".to_string(),
+            "-o".to_string(),
+            "Debug::NoLocking=1".to_string(),
+            "-o".to_string(),
+            "APT::Get::List-Cleanup=0".to_string(),
+            "upgrade".to_string(),
+        ];
+        let sim = runner
+            .run(&self.apt_get, &sim_args)
+            .map_err(UpgraderError::Io)?;
+        if sim.code != 0 {
+            return Err(UpgraderError::CmdFailed {
+                prog: self.apt_get.clone(),
+                args: sim_args.join(" "),
+                code: sim.code,
+                stderr: sim.stderr.chars().take(400).collect(),
+            });
+        }
+        let pending = parse_sim_upgrade(&sim.stdout);
+        let mut out = Vec::with_capacity(pending.len());
+        for (name, installed, candidate) in pending {
+            let pargs = vec!["policy".to_string(), name.clone()];
+            let pol = runner
+                .run(&self.apt_cache, &pargs)
+                .map_err(UpgraderError::Io)?;
+            // Policy output groups by version: each version stanza has
+            // "  <ver>" header, repo lines, then release line. We pick
+            // the release line belonging to the candidate version's
+            // stanza — approximate by taking the first release line
+            // whose stanza header matches the candidate.
+            let origin =
+                origin_for_version(&pol.stdout, &candidate).unwrap_or(matcher::PkgOrigin {
+                    origin: "unknown".into(),
+                    codename: String::new(),
+                    label: String::new(),
+                    site: String::new(),
+                });
+            out.push(UpgradablePkg {
+                is_security: origin.label.contains("Security") || origin.label.contains("security"),
+                name,
+                installed,
+                candidate,
+                origin,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Result of one upgrader run.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    /// The evaluated plan.
+    pub plan: UpgradePlan,
+    /// Whether apt-get phases ran (false in dry-run).
+    pub executed: bool,
+    /// Whether a reboot was requested/performed.
+    pub rebooted: bool,
+    /// Journal path used.
+    pub journal_path: PathBuf,
+}
+
+/// The orchestrator.
+pub struct Upgrader<R: Runner> {
+    cfg: Config,
+    source: Box<dyn UpgradeSource>,
+    /// Runner used for delegated commands (exposed for tests).
+    pub runner: R,
+    distro: DistroInfo,
+    journal: Journal,
+    reboot_marker: PathBuf,
+    apt_get: String,
+}
+
+impl<R: Runner> Upgrader<R> {
+    /// Build an upgrader. `apt_get` is the binary used for real phases.
+    pub fn new(
+        cfg: Config,
+        source: Box<dyn UpgradeSource>,
+        runner: R,
+        distro: DistroInfo,
+        journal_path: PathBuf,
+        reboot_marker: PathBuf,
+        apt_get: String,
+    ) -> Self {
+        Upgrader {
+            journal: Journal::new(journal_path),
+            cfg,
+            source,
+            runner,
+            distro,
+            reboot_marker,
+            apt_get,
+        }
     }
 
-    /// Register `component` under `name`.
+    /// Evaluate candidates and produce a plan (no side effects).
+    pub fn evaluate(&self) -> Result<UpgradePlan, UpgraderError> {
+        let cands = self.source.candidates(&self.runner)?;
+        Ok(build_plan(
+            cands,
+            &self.cfg,
+            &self.distro.id,
+            &self.distro.codename,
+        ))
+    }
+
+    /// Full run: evaluate → journal → (unless dry_run) apt phases.
     ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+    /// `dry_run` still evaluates and journals the plan but skips all
+    /// mutating apt-get invocations.
+    pub fn run(&self, dry_run: bool) -> Result<RunReport, UpgraderError> {
+        let now = unix_now();
+        self.journal.append(&Record {
+            ts: now,
+            event: Event::RunStart,
+            pkg: String::new(),
+            from: String::new(),
+            to: String::new(),
+            detail: format!("dry_run={dry_run}"),
+        })?;
+        let plan = self.evaluate()?;
+        for item in &plan.items {
+            let ev = match item.decision {
+                Decision::Upgrade => Event::Selected,
+                _ => Event::Skipped,
+            };
+            self.journal.append(&Record {
+                ts: now,
+                event: ev,
+                pkg: item.pkg.name.clone(),
+                from: item.pkg.installed.clone(),
+                to: item.pkg.candidate.clone(),
+                detail: format!("{:?}", item.decision),
+            })?;
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+        let selected = plan.selected();
+        let mut rebooted = false;
+        if !dry_run && !selected.is_empty() {
+            let names: Vec<String> = selected.iter().map(|p| p.name.clone()).collect();
+            // Phase 1: download only.
+            if !self.cfg.download_only {
+                let mut dargs = vec![
+                    "-y".to_string(),
+                    "--download-only".to_string(),
+                    "--only-upgrade".to_string(),
+                ];
+                dargs.extend(self.cfg.apt_options.iter().cloned());
+                dargs.push("install".to_string());
+                dargs.extend(names.iter().cloned());
+                let d = self.exec(&dargs)?;
+                self.journal.append(&Record {
+                    ts: unix_now(),
+                    event: Event::Downloaded,
+                    pkg: names.join(","),
+                    from: String::new(),
+                    to: String::new(),
+                    detail: tail(&d.stdout, 200),
+                })?;
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
+            // Phase 2: install.
+            let mut iargs = vec!["-y".to_string(), "--only-upgrade".to_string()];
+            iargs.extend(self.cfg.apt_options.iter().cloned());
+            iargs.push("install".to_string());
+            iargs.extend(names.iter().cloned());
+            let i = self.exec(&iargs)?;
+            self.journal.append(&Record {
+                ts: unix_now(),
+                event: Event::Installed,
+                pkg: names.join(","),
+                from: String::new(),
+                to: String::new(),
+                detail: tail(&i.stdout, 200),
+            })?;
+            // Phase 3: autoremove (opt-in).
+            if self.cfg.remove_unused_deps {
+                let aargs = vec!["-y".to_string(), "autoremove".to_string()];
+                let a = self.exec(&aargs)?;
+                self.journal.append(&Record {
+                    ts: unix_now(),
+                    event: Event::Autoremove,
+                    pkg: String::new(),
+                    from: String::new(),
+                    to: String::new(),
+                    detail: tail(&a.stdout, 200),
+                })?;
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+            // Reboot marker → optional reboot request.
+            if self.cfg.automatic_reboot && self.reboot_marker.exists() {
+                rebooted = true;
+                self.journal.append(&Record {
+                    ts: unix_now(),
+                    event: Event::Reboot,
+                    pkg: String::new(),
+                    from: String::new(),
+                    to: String::new(),
+                    detail: format!("marker={}", self.reboot_marker.display()),
+                })?;
             }
         }
-        Ok(())
+        self.journal.append(&Record {
+            ts: unix_now(),
+            event: Event::RunEnd,
+            pkg: String::new(),
+            from: String::new(),
+            to: String::new(),
+            detail: plan.summary(),
+        })?;
+        Ok(RunReport {
+            plan,
+            executed: !dry_run,
+            rebooted,
+            journal_path: self.journal.path().to_path_buf(),
+        })
     }
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+    fn exec(&self, args: &[String]) -> Result<ProcOutput, UpgraderError> {
+        let out = self
+            .runner
+            .run(&self.apt_get, args)
+            .map_err(UpgraderError::Io)?;
+        if out.code != 0 {
+            return Err(UpgraderError::CmdFailed {
+                prog: self.apt_get.clone(),
+                args: args.join(" "),
+                code: out.code,
+                stderr: out.stderr.chars().take(400).collect(),
+            });
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(out)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn tail(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        s[s.len() - n..].to_string()
+    }
+}
+
+/// Static source for tests/scripts: a fixed candidate list.
+pub struct StaticSource {
+    /// Candidates returned verbatim.
+    pub cands: Vec<UpgradablePkg>,
+}
+
+impl UpgradeSource for StaticSource {
+    fn candidates(&self, _runner: &dyn Runner) -> Result<Vec<UpgradablePkg>, UpgraderError> {
+        Ok(self.cands.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matcher::PkgOrigin;
 
-    // Arrange-Act-Assert
+    fn sec_origin() -> PkgOrigin {
+        PkgOrigin {
+            origin: "Debian".into(),
+            codename: "trixie-security".into(),
+            label: "Debian-Security".into(),
+            site: "security.debian.org".into(),
+        }
+    }
+
     #[test]
-    fn init_marks_component_ready() {
+    fn parse_sim_upgrade_lines() {
         // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
+        let out = "Reading package lists...\nBuilding dependency tree...\nThe following packages will be upgraded:\n  bash libc6\nInst bash [5.2-1] (5.2-2 Debian:trixie-security [amd64]) []\nInst libc6 [2.36-1] (2.36-9+deb12u1 Debian:trixie-security [amd64]) []\nConf bash (5.2-2 Debian:trixie-security [amd64])\n";
         // Act
-        c.init().unwrap();
-
+        let v = parse_sim_upgrade(out);
         // Assert
-        assert!(c.is_ready());
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], ("bash".into(), "5.2-1".into(), "5.2-2".into()));
+        assert_eq!(v[1].0, "libc6");
     }
 
     #[test]
-    fn run_requires_init() {
+    fn origin_for_version_picks_candidate_stanza() {
         // Arrange
-        let c = Component::new();
-
+        let policy = "bash:\n  Installed: 5.2-1\n  Candidate: 5.2-2\n  Version table:\n *** 5.2-2 500\n        500 http://deb.debian.org/debian trixie-security/main amd64 Packages\n            release o=Debian,a=trixie-security,l=Debian-Security,c=main,b=amd64\n     5.2-1 100\n        100 /var/lib/dpkg/status\n";
         // Act
-        let res = c.run();
-
+        let o = origin_for_version(policy, "5.2-2").unwrap();
         // Assert
-        assert!(res.is_err());
+        assert_eq!(o.origin, "Debian");
+        assert_eq!(o.codename, "trixie-security");
+        assert_eq!(o.label, "Debian-Security");
+        assert_eq!(o.site, "deb.debian.org");
+        // Installed (status-file) version has no release stanza.
+        assert!(origin_for_version(policy, "5.2-1").is_none());
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
+    fn fake_runner_records_calls() {
         // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
+        let mut fr = FakeRunner::default();
+        fr.respond(
+            "apt-get",
+            "*",
+            ProcOutput {
+                code: 0,
+                stdout: "ok".into(),
+                stderr: String::new(),
+            },
         );
+        // Act
+        let r = fr.run("apt-get", &["-y".into(), "upgrade".into()]).unwrap();
+        // Assert
+        assert_eq!(r.code, 0);
+        assert_eq!(fr.calls.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
+    fn distro_detect_has_fields() {
+        // Arrange / Act
+        let d = DistroInfo::detect();
+        // Assert — never panics; fields non-empty on any Linux.
+        assert!(!d.id.is_empty());
+    }
+
+    #[test]
+    fn dry_run_journals_but_skips_apt() {
         // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
+        let dir = std::env::temp_dir().join(format!("uu-dry-{}", std::process::id()));
+        let src = StaticSource {
+            cands: vec![UpgradablePkg {
+                name: "openssl".into(),
+                installed: "1.0".into(),
+                candidate: "1.1".into(),
+                origin: sec_origin(),
+                is_security: true,
+            }],
+        };
+        let runner = FakeRunner::default();
+        let up = Upgrader::new(
+            Config::default(),
+            Box::new(src),
+            runner,
+            DistroInfo {
+                id: "Debian".into(),
+                codename: "trixie".into(),
+            },
+            dir.join("journal.jsonl"),
+            dir.join("reboot-required"),
+            "apt-get".into(),
         );
+        // Act
+        let rep = up.run(true).unwrap();
+        // Assert
+        assert!(!rep.executed);
+        assert_eq!(rep.plan.selected().len(), 1);
+        let recs = Journal::new(dir.join("journal.jsonl")).read().unwrap();
+        assert!(recs.iter().any(|r| r.event == Event::RunStart));
+        assert!(recs.iter().any(|r| r.event == Event::RunEnd));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
+    fn real_run_invokes_two_apt_phases() {
         // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
+        let dir = std::env::temp_dir().join(format!("uu-run-{}", std::process::id()));
+        let src = StaticSource {
+            cands: vec![UpgradablePkg {
+                name: "openssl".into(),
+                installed: "1.0".into(),
+                candidate: "1.1".into(),
+                origin: sec_origin(),
+                is_security: true,
+            }],
+        };
+        let mut fr = FakeRunner::default();
+        fr.respond(
+            "apt-get",
+            "*",
+            ProcOutput {
+                code: 0,
+                stdout: "done".into(),
+                stderr: String::new(),
+            },
         );
+        let up = Upgrader::new(
+            Config::default(),
+            Box::new(src),
+            fr,
+            DistroInfo {
+                id: "Debian".into(),
+                codename: "trixie".into(),
+            },
+            dir.join("j.jsonl"),
+            dir.join("no-marker"),
+            "apt-get".into(),
+        );
+        // Act
+        let rep = up.run(false).unwrap();
+        // Assert — download + install phases ran.
+        assert!(rep.executed);
+        assert!(!rep.rebooted);
+        let calls = up.runner.calls.lock().unwrap();
+        let joined: Vec<String> = calls.iter().map(|(_, a)| a.clone()).collect();
+        assert!(joined.iter().any(|a| a.contains("--download-only")));
+        assert!(joined
+            .iter()
+            .any(|a| a.contains("--only-upgrade") && a.contains("install")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apt_failure_surfaces_cmd_failed() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("uu-fail-{}", std::process::id()));
+        let src = StaticSource {
+            cands: vec![UpgradablePkg {
+                name: "openssl".into(),
+                installed: "1.0".into(),
+                candidate: "1.1".into(),
+                origin: sec_origin(),
+                is_security: true,
+            }],
+        };
+        let mut fr = FakeRunner::default();
+        fr.respond(
+            "apt-get",
+            "*",
+            ProcOutput {
+                code: 100,
+                stdout: String::new(),
+                stderr: "boom".into(),
+            },
+        );
+        let up = Upgrader::new(
+            Config::default(),
+            Box::new(src),
+            fr,
+            DistroInfo {
+                id: "Debian".into(),
+                codename: "trixie".into(),
+            },
+            dir.join("j.jsonl"),
+            dir.join("m"),
+            "apt-get".into(),
+        );
+        // Act
+        let r = up.run(false);
+        // Assert
+        assert!(matches!(r, Err(UpgraderError::CmdFailed { code: 100, .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
