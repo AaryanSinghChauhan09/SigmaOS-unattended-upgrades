@@ -14,8 +14,8 @@ Use this skill whenever modifying `SigmaOS-unattended-upgrades` code, manifests,
 - **Rust Safety Guard (`#![forbid(unsafe_code)]`):** Yes
 - **Provides:** `unattended-upgrades`, `security-updates`, `auto-upgrade`
 - **Depends On:** `SigmaOS-apt`
-- **Test Evidence:** cargo test: 35 tests (27 lib + 8 integration); fmt/clippy clean; CLI e2e verified vs real apt-get/apt-cache (0 pending upgrades, clean plan)
-- **Next Milestone:** systemd/cron timer unit, mail-on-error reporting, phased upgrades (MinimalSteps), apt-history candidate feed
+- **Test Evidence:** `cargo test --offline`: 36 tests (27 lib + 9 integration); fmt/clippy clean; `MinimalSteps` phased installs, `Mail`/`MailOnlyOnError`, `AptHistorySource`, `systemd` service/timer + `cron` units
+- **Next Milestone:** `trixie-sigmaos` security-pocket pin verification in `SigmaOS-ISO` live/installed targets
 
 ## 2. Source of Truth
 
@@ -30,7 +30,7 @@ Use this skill whenever modifying `SigmaOS-unattended-upgrades` code, manifests,
 - **SigmaOS Core Mandates:**
   - **No Demo & No Stub:** ship real, tested code; never leave `todo!()` or dummy outputs.
   - **SigmaOS Identity Only:** never leak upstream/external project names into shipped code, comments, or UI. Maintain `GPL-3.0-or-later`.
-  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Interface Segregation, Separation of Mechanism & Policy, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
+  - **SOLID, GRASP & Systems Discipline:** Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion, Separation of Mechanism & Policy, Law of Demeter, CQS/CQRS, Composition over Inheritance, Gall's Law, Power of Ten, Deutsch Limit, Rule of Three, Boy Scout Rule, FIRST + AAA, Fail-Fast, Secure Defaults, DRY/KISS/YAGNI.
   - **Git & Security Hygiene:** single `main` branch (feature branches only for isolated tests, merged after passing), zero hardcoded secrets, no stale tags/releases.
 - **Domain-Specific Rules:**
   - Validate package names, versions, architectures, and archive paths; reject `/` or `..` path traversal and untrusted symlinks.
