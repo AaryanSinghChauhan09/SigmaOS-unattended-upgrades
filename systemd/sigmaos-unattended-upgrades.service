@@ -1,0 +1,10 @@
+[Unit]
+Description=SigmaOS Unattended Security Upgrades
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sigmaos-unattended-upgrades run --apply
+Nice=10
+IOSchedulingClass=idle

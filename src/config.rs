@@ -119,6 +119,12 @@ pub struct Config {
     pub download_only: bool,
     /// Enable syslog-style stderr logging.
     pub syslog_enable: bool,
+    /// Install upgrades one package at a time so interruption is safe.
+    pub minimal_steps: bool,
+    /// Optional recipient address for upgrade/error reports.
+    pub mail: Option<String>,
+    /// Send mail only when an error occurs (default true).
+    pub mail_only_on_error: bool,
     /// Extra apt options appended verbatim.
     pub apt_options: Vec<String>,
     /// Parse warnings.
@@ -141,6 +147,9 @@ impl Default for Config {
             remove_unused_deps: false,
             download_only: false,
             syslog_enable: true,
+            minimal_steps: true,
+            mail: None,
+            mail_only_on_error: true,
             apt_options: Vec::new(),
             warnings: Vec::new(),
         }
@@ -297,9 +306,29 @@ pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
                 let v = line.split_whitespace().nth(1).unwrap_or("");
                 cfg.syslog_enable = parse_bool(v).unwrap_or(false);
             }
-            "APT::Periodic::Unattended-Upgrade"
-            | "Unattended-Upgrade::MinimalSteps"
-            | "Unattended-Upgrade::InstallOnShutdown" => {
+            "Unattended-Upgrade::MinimalSteps" => {
+                let v = line.split_whitespace().nth(1).unwrap_or("");
+                cfg.minimal_steps = parse_bool(v).unwrap_or(true);
+            }
+            "Unattended-Upgrade::Mail" => {
+                let v = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim_end_matches(';')
+                    .trim_matches('"')
+                    .trim();
+                cfg.mail = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
+            "Unattended-Upgrade::MailOnlyOnError" => {
+                let v = line.split_whitespace().nth(1).unwrap_or("");
+                cfg.mail_only_on_error = parse_bool(v).unwrap_or(true);
+            }
+            "APT::Periodic::Unattended-Upgrade" | "Unattended-Upgrade::InstallOnShutdown" => {
                 // Acknowledged; no behavioral change in this component.
             }
             _ => cfg

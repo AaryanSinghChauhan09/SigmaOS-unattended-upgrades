@@ -105,3 +105,60 @@ fn sys_runner_runs_true_binary() {
     // Assert
     assert_eq!(out.code, 0);
 }
+
+#[test]
+fn minimal_steps_mail_on_error_and_apt_history_source() {
+    // Arrange
+    let dir = std::env::temp_dir().join(format!("uu-phase-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hist_path = dir.join("history.log");
+    std::fs::write(
+        &hist_path,
+        "Start-Date: 2026-12-26  10:00:00\n\
+         Upgrade: libssl3t64:amd64 (3.4.0-1, 3.4.1-1), curl:amd64 (8.11.0-1, 8.11.1-1)\n",
+    )
+    .unwrap();
+    let cfg = sigmaos_unattended_upgrades_lib::config::parse_config(
+        "Unattended-Upgrade::MinimalSteps \"true\";\n\
+         Unattended-Upgrade::Mail \"ops@sigmaos.local\";\n\
+         Unattended-Upgrade::MailOnlyOnError \"true\";\n",
+    )
+    .unwrap();
+    let runner = FakeRunner {
+        responses: vec![(
+            "apt-get".to_string(),
+            "*".to_string(),
+            sigmaos_unattended_upgrades_lib::ProcOutput {
+                code: 0,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+            },
+        )],
+        ..FakeRunner::default()
+    };
+    let up = Upgrader::new(
+        cfg,
+        Box::new(sigmaos_unattended_upgrades_lib::AptHistorySource { path: hist_path }),
+        runner,
+        DistroInfo {
+            id: "SigmaOS".into(),
+            codename: "trixie".into(),
+        },
+        dir.join("journal.jsonl"),
+        dir.join("reboot-required"),
+        "apt-get".into(),
+    );
+
+    // Act
+    let rep = up.run(false).unwrap();
+    let calls = up.runner.calls.lock().unwrap();
+
+    // Assert
+    assert!(rep.executed);
+    assert_eq!(rep.plan.selected().len(), 2);
+    // 1 download-only + 2 per-package minimal-steps installs; MailOnlyOnError=true so no sendmail
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].1.ends_with("install curl"));
+    assert!(calls[2].1.ends_with("install libssl3t64"));
+}

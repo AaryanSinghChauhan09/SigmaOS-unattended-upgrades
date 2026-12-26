@@ -14,7 +14,9 @@ use sigmaos_unattended_upgrades_lib::config::load_config;
 use sigmaos_unattended_upgrades_lib::journal::{Event, Journal};
 use sigmaos_unattended_upgrades_lib::plan::Decision;
 use sigmaos_unattended_upgrades_lib::plan::UpgradablePkg;
-use sigmaos_unattended_upgrades_lib::{AptSource, DistroInfo, StaticSource, SysRunner, Upgrader};
+use sigmaos_unattended_upgrades_lib::{
+    AptHistorySource, AptSource, DistroInfo, StaticSource, SysRunner, Upgrader,
+};
 
 const DEFAULT_CONFIG: &str = "/etc/sigmaos/unattended-upgrades.conf";
 const FALLBACK_CONFIG: &str = "/etc/apt/apt.conf.d/50unattended-upgrades";
@@ -32,6 +34,7 @@ struct Args {
     reboot_marker: String,
     apply: bool,
     json: bool,
+    history: Option<String>,
     static_cands: Vec<UpgradablePkg>,
 }
 
@@ -50,7 +53,9 @@ fn usage() -> ! {
          \x20                      (default is dry-run even for `run`)\n\
          \x20 --static-cand NAME=INST=CAND=ORIGIN[,LABEL=..]  inject a candidate\n\
          \x20                      (repeatable; skips apt discovery)\n\
-         \x20 --json                machine-readable output"
+         \x20 --history PATH       read candidates from apt history.log\n\
+         \x20 --json               machine-readable output\n\
+         \x20 -V, --version        print version"
     );
     std::process::exit(2);
 }
@@ -60,6 +65,13 @@ fn parse_args() -> Args {
     let Some(cmd) = it.next() else {
         usage();
     };
+    if matches!(cmd.as_str(), "-V" | "--version") {
+        println!("sigmaos-unattended-upgrades {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+    if matches!(cmd.as_str(), "-h" | "--help") {
+        usage();
+    }
     if !matches!(cmd.as_str(), "check" | "run" | "status" | "journal") {
         usage();
     }
@@ -74,6 +86,7 @@ fn parse_args() -> Args {
         reboot_marker: DEFAULT_REBOOT_MARKER.into(),
         apply: false,
         json: false,
+        history: None,
         static_cands: Vec::new(),
     };
     while let Some(arg) = it.next() {
@@ -87,6 +100,7 @@ fn parse_args() -> Args {
             "--reboot-marker" => a.reboot_marker = it.next().unwrap_or_else(|| usage()),
             "--apply" => a.apply = true,
             "--json" => a.json = true,
+            "--history" => a.history = Some(it.next().unwrap_or_else(|| usage())),
             "--static-cand" => {
                 let spec = it.next().unwrap_or_else(|| usage());
                 a.static_cands.push(parse_static_cand(&spec));
@@ -208,7 +222,11 @@ fn main() {
         }
         "check" | "run" => {
             let source: Box<dyn sigmaos_unattended_upgrades_lib::UpgradeSource> =
-                if a.static_cands.is_empty() {
+                if let Some(hist) = &a.history {
+                    Box::new(AptHistorySource {
+                        path: std::path::PathBuf::from(hist),
+                    })
+                } else if a.static_cands.is_empty() {
                     Box::new(AptSource {
                         apt_get: a.apt_get.clone(),
                         apt_cache: a.apt_cache.clone(),

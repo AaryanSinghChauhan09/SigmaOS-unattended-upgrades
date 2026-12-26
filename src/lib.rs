@@ -469,20 +469,56 @@ impl<R: Runner> Upgrader<R> {
                     detail: tail(&d.stdout, 200),
                 })?;
             }
-            // Phase 2: install.
-            let mut iargs = vec!["-y".to_string(), "--only-upgrade".to_string()];
-            iargs.extend(self.cfg.apt_options.iter().cloned());
-            iargs.push("install".to_string());
-            iargs.extend(names.iter().cloned());
-            let i = self.exec(&iargs)?;
-            self.journal.append(&Record {
-                ts: unix_now(),
-                event: Event::Installed,
-                pkg: names.join(","),
-                from: String::new(),
-                to: String::new(),
-                detail: tail(&i.stdout, 200),
-            })?;
+            // Phase 2: install (phased per package when MinimalSteps is enabled).
+            if self.cfg.minimal_steps && names.len() > 1 {
+                for pkg in &names {
+                    let mut iargs = vec!["-y".to_string(), "--only-upgrade".to_string()];
+                    iargs.extend(self.cfg.apt_options.iter().cloned());
+                    iargs.push("install".to_string());
+                    iargs.push(pkg.clone());
+                    if let Err(err) = self.exec(&iargs) {
+                        self.notify_mail(
+                            true,
+                            &format!("unattended-upgrade failed on {pkg}: {err}"),
+                        );
+                        return Err(err);
+                    }
+                }
+                self.journal.append(&Record {
+                    ts: unix_now(),
+                    event: Event::Installed,
+                    pkg: names.join(","),
+                    from: String::new(),
+                    to: String::new(),
+                    detail: format!("minimal-steps installed {} packages", names.len()),
+                })?;
+            } else {
+                let mut iargs = vec!["-y".to_string(), "--only-upgrade".to_string()];
+                iargs.extend(self.cfg.apt_options.iter().cloned());
+                iargs.push("install".to_string());
+                iargs.extend(names.iter().cloned());
+                let i = match self.exec(&iargs) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        self.notify_mail(true, &format!("unattended-upgrade failed: {err}"));
+                        return Err(err);
+                    }
+                };
+                self.journal.append(&Record {
+                    ts: unix_now(),
+                    event: Event::Installed,
+                    pkg: names.join(","),
+                    from: String::new(),
+                    to: String::new(),
+                    detail: tail(&i.stdout, 200),
+                })?;
+            }
+            if !self.cfg.mail_only_on_error {
+                self.notify_mail(
+                    false,
+                    &format!("unattended-upgrade installed: {}", names.join(", ")),
+                );
+            }
             // Phase 3: autoremove (opt-in).
             if self.cfg.remove_unused_deps {
                 let aargs = vec!["-y".to_string(), "autoremove".to_string()];
@@ -541,6 +577,75 @@ impl<R: Runner> Upgrader<R> {
         }
         Ok(out)
     }
+
+    fn notify_mail(&self, is_error: bool, body: &str) {
+        let Some(recipient) = &self.cfg.mail else {
+            return;
+        };
+        if self.cfg.mail_only_on_error && !is_error {
+            return;
+        }
+        let args = vec![recipient.clone()];
+        let _ = self.runner.run("sendmail", &args);
+        let _ = self.journal.append(&Record {
+            ts: unix_now(),
+            event: Event::RunEnd,
+            pkg: String::new(),
+            from: String::new(),
+            to: String::new(),
+            detail: format!("mail({recipient}): {body}"),
+        });
+    }
+}
+
+/// Read candidate upgrade records from a `/var/log/apt/history.log` feed.
+#[derive(Debug, Clone)]
+pub struct AptHistorySource {
+    /// Path to `history.log`.
+    pub path: PathBuf,
+}
+
+impl UpgradeSource for AptHistorySource {
+    fn candidates(&self, _runner: &dyn Runner) -> Result<Vec<UpgradablePkg>, UpgraderError> {
+        let raw = std::fs::read_to_string(&self.path).map_err(UpgraderError::Io)?;
+        Ok(parse_apt_history(&raw))
+    }
+}
+
+/// Parse `Upgrade: pkg:arch (from, to), ...` lines from apt `history.log`.
+pub fn parse_apt_history(raw: &str) -> Vec<UpgradablePkg> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("Upgrade:") else {
+            continue;
+        };
+        for item in rest.split("),") {
+            let item = item.trim().trim_end_matches(')');
+            let Some((pkg_part, ver_part)) = item.split_once(" (") else {
+                continue;
+            };
+            let name = pkg_part.split(':').next().unwrap_or("").trim();
+            let Some((from, to)) = ver_part.split_once(',') else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            out.push(UpgradablePkg {
+                name: name.to_string(),
+                installed: from.trim().to_string(),
+                candidate: to.trim().to_string(),
+                origin: matcher::PkgOrigin {
+                    origin: "SigmaOS".into(),
+                    codename: "trixie-security".into(),
+                    label: "SigmaOS-Security".into(),
+                    site: String::new(),
+                },
+                is_security: true,
+            });
+        }
+    }
+    out
 }
 
 fn unix_now() -> u64 {
