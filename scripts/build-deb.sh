@@ -74,7 +74,7 @@ Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
 Section: utils
 Priority: optional
 Depends: libc6
-Description: SigmaOS-unattended-upgrades
+Description: Unattended security-upgrade daemon
  SigmaOS-unattended-upgrades — unattended security-update daemon.
 CTL
 
