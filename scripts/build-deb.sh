@@ -73,7 +73,8 @@ Architecture: ${ARCH}
 Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6
+Depends: libc6, apt
+Recommends: default-mta | mail-transport-agent
 Description: Unattended security-upgrade daemon
  SigmaOS-unattended-upgrades — unattended security-update daemon.
 CTL
