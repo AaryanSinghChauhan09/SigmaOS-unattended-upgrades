@@ -8,18 +8,18 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-unattended-upgrades
 - **Description:** Unattended security-upgrade daemon — apt origin/pattern allow-lists, phased apt-get download+install, dry-run default, JSONL upgrade journal
-- **Implementation:** Rust — 8 source file(s), ~2375 LOC
+- **Implementation:** Rust — 8 source file(s), ~2584 LOC + 2 shell script(s), ~182 LOC
 - **Language:** rust · **Maturity:** Beta
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** merge: reconcile remote docs/skills history with local implementation (2026-12-25)
-- **Working tree:** 10 uncommitted change(s)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-unattended-upgrades.git
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
-- **Interconnect:** **MISSING** `tools-sigmaos.sh`
+- **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** unattended-upgrades, security-updates, auto-upgrade
 - **Depends on:** SigmaOS-apt
 
