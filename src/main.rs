@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SigmaOS-unattended-upgrades — unattended security-update daemon.
 //!
 //! Commands:
