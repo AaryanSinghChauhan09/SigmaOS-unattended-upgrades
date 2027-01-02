@@ -1,6 +1,7 @@
 ## SigmaOS-unattended-upgrades
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-unattended-upgrades — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-unattended-upgrades — Regression Matrix
 - [SIGMAOS-UNATTENDED-UPGRADES_Wiki](SIGMAOS-UNATTENDED-UPGRADES_Wiki.md) — SigmaOS-SigmaOS-unattended-upgrades Component Wiki
 - [UNATTENDED-UPGRADES_Wiki](UNATTENDED-UPGRADES_Wiki.md) — SigmaOS-unattended-upgrades Component Wiki
